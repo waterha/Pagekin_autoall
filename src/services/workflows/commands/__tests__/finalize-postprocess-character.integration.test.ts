@@ -1478,6 +1478,41 @@ describe('重复定稿修复让连续性记录过期之后，重试本章的后�
     expect(SummaryRepository.listPendingFinalizedRelationCandidates(db()).map(item => item.value)).toEqual(['rival'])
   })
 
+  it.each([
+    ['角色单步重试', ['character_cards']],
+    ['整卡显式重试', ['chapter_notes', 'character_cards']],
+    ['自动化恢复全部失败步骤', undefined],
+  ] as const)('%s 遇到已过期的前置要点时先自动补齐，不重复请求同一个前置缺失错误', async (_label, stepKeys) => {
+    await characterStepFailsThenReopenRepairsDuplicate(1)
+
+    const retried = await command(content, { onlyFailed: true, retryInvalidResult: true, stepKeys })
+      .execute({ step: {}, context: workflowContext, callbacks: callbacks() })
+
+    expect(retried.steps.character_cards).toMatchObject({ ok: true })
+    expect(retried.steps.chapter_notes).toMatchObject({ ok: true })
+    expect(notesRow()).toEqual({ notes: 'Notes take 2.', generation: currentGeneration() })
+    expect(calls).toEqual({ notes: 2, character: 2 })
+  })
+
+  it('前置要点自动修复失败时保留失败，不提交角色状态也不重新定稿正文', async () => {
+    await characterStepFailsThenReopenRepairsDuplicate(1)
+    const notesBefore = notesRow()
+    useFakeModelStream.setState({ generateStream: vi.fn(async (_messages, streamCallbacks) => {
+      streamCallbacks.onError?.('synthetic stream interrupted')
+      return 'synthetic-request'
+    }) })
+
+    const status = await command(content, { onlyFailed: true, retryInvalidResult: true, stepKeys: ['character_cards'] })
+      .execute({ step: {}, context: workflowContext, callbacks: callbacks() })
+
+    expect(status.steps.chapter_notes.ok).toBe(false)
+    expect(status.steps.character_cards).toMatchObject({ ok: false, error: 'GENERATION_FINALIZATION_PREDECESSOR_REQUIRED' })
+    expect(notesRow()).toEqual(notesBefore)
+    expect(SummaryRepository.readFinalizedSource(7)).toMatchObject({ status: 'valid', snapshot: { content } })
+    expect(useFakeModelStream.getState().generateStream).toHaveBeenCalledTimes(1)
+    expect(SummaryRepository.listPendingFinalizedCharacterStateCandidates()).toEqual([])
+  })
+
   it('修复的是更晚的章、本章要点仍然有效：点一次重试只跑角色状态，不重新生成要点', async () => {
     await characterStepFailsThenReopenRepairsDuplicate(3)
 
@@ -1486,6 +1521,34 @@ describe('重复定稿修复让连续性记录过期之后，重试本章的后�
     expect(await outcomes()).toEqual(ALL_DONE)
     expect(SummaryRepository.listPendingFinalizedCharacterStateCandidates()).toMatchObject([{ field: 'keyItems' }])
     expect(calls).toEqual({ notes: 1, character: 2 })
+  })
+
+  it('无范围的 onlyFailed 修复不因历史要点过期而重跑已成功的角色步骤', async () => {
+    await finalize()
+    invalidateContinuityProjectionFrom(db(), 1)
+    const notesBefore = notesRow()
+
+    await command(content, { onlyFailed: true, retryInvalidResult: true })
+      .execute({ step: {}, context: workflowContext, callbacks: callbacks() })
+
+    expect(notesRow()).toEqual(notesBefore)
+    expect(calls).toEqual({ notes: 1, character: 1 })
+  })
+
+  it('无范围修复读取历史步骤失败时停止，不把读取异常当成需要补齐要点', async () => {
+    await finalize()
+    invalidateContinuityProjectionFrom(db(), 1)
+    const readSteps = vi.spyOn(PostProcessRepository, 'getSteps').mockImplementationOnce(() => {
+      throw new Error('synthetic status read failed')
+    })
+    try {
+      await expect(command(content, { onlyFailed: true, retryInvalidResult: true })
+        .execute({ step: {}, context: workflowContext, callbacks: callbacks() }))
+        .rejects.toThrow('synthetic status read failed')
+      expect(calls).toEqual({ notes: 1, character: 1 })
+    } finally {
+      readSteps.mockRestore()
+    }
   })
 
   it('要点仍然有效时被重试一并点名：不再调模型，要点原样不动', async () => {

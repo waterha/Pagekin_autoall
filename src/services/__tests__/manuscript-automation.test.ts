@@ -594,6 +594,22 @@ describe('正文自动化', () => {
     expect(order.slice(0, 2)).toEqual(['repair-1', 'write-2'])
   })
 
+  it('前置要点显示成功但角色报前置缺失时自动补齐要点，成功后继续下一章且不重复定稿', async () => {
+    makeDraft(1); leaveFailedPostProcessing(1)
+    postSteps.get(1)![1] = { stepKey: 'chapter_notes', label: '章节要点', ok: true }
+
+    await startManuscriptAutomation()
+
+    expect(commands.repair).toHaveBeenCalledOnce()
+    expect(commands.repair.mock.calls[0][0]).toMatchObject({ onlyFailed: true, retryInvalidResult: true,
+      stepKeys: ['chapter_notes', 'character_cards'], draftId: 10 })
+    expect(order.slice(0, 2)).toEqual(['repair-1', 'write-2'])
+    expect(order).not.toContain('write-1')
+    expect(order).not.toContain('finalize-1')
+    expect(drafts.get(10)!.status).toBe('finalized')
+    expect(useManuscriptAutomation.getState().error).toBe(false)
+  })
+
   it('后处理状态读取失败时不启动模型调用', async () => {
     makeDraft(1); leaveFailedPostProcessing(1)
     const original = commands.invoke.getMockImplementation()!

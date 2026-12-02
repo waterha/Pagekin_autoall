@@ -404,11 +404,43 @@ export class RunFinalizePostProcessCommand extends BaseWorkflowCommand<PostProce
         'The finalized manuscript source receipt is stale, so post-processing was not started.',
       ))
     }
+    // The step table is only a historical success flag. A projection repair can invalidate
+    // the notes receipt while leaving that flag set; retrying cards alone then repeatedly
+    // fails at begin with PREDECESSOR_REQUIRED. Resolve the dependency once, from main's
+    // current receipt, before freezing retries and before the pipeline skips successful rows.
+    let stepKeys = this.params.stepKeys
+    let repairNotes = false
+    let willRunCharacters = !stepKeys || stepKeys.includes('character_cards')
+    if (this.params.onlyFailed && !stepKeys) {
+      // Unlike the UI's best-effort status reader, propagate read failures here:
+      // an unknown execution scope must not trigger an extra paid prerequisite run.
+      const priorRun = await ipc.invokeWithProjectSession(projectSession, 'db:post-process-get-latest-run',
+        'chapter_finalize', String(this.params.chapterNumber), this.params.project.path)
+      if (priorRun) {
+        const priorSteps = await ipc.invokeWithProjectSession(projectSession, 'db:post-process-get-steps',
+          priorRun.id, this.params.project.path)
+        willRunCharacters = !priorSteps.find(step => step.stepKey === 'character_cards')?.ok
+      }
+    }
+    if ((this.params.onlyFailed || stepKeys) && willRunCharacters) {
+      const notes = await ipc.invokeWithProjectSession(projectSession, 'finalization-generation:read', {
+        slot: { source: this.params.finalizedSource, stepKey: 'chapter_notes' },
+      })
+      // A standalone character run can legitimately have no generation sibling (legacy
+      // continuity). Do not manufacture a notes request in that case; main owns that check.
+      if (notes && !notes.effect) {
+        repairNotes = true
+        if (stepKeys && !stepKeys.includes('chapter_notes')) stepKeys = ['chapter_notes', ...stepKeys]
+        callbacks.log(workflowUiText(context,
+          '角色状态的前置章节要点缺失或已失效，先自动修复章节要点，再继续角色状态。',
+          'The chapter-notes prerequisite is missing or stale. Repairing notes before continuing character state.'))
+      }
+    }
     // Capture once before the pipeline's withRetry; a transport retry must keep the same failed result.
     const explicit: Partial<Record<FinalizationStepKey, { retryRunId: string; retryOf?: FinalizedCharacterArtifact }>> = {}
     if (this.params.retryInvalidResult) {
       for (const stepKey of ['chapter_notes', 'character_cards'] as const) {
-        if (this.params.stepKeys && !this.params.stepKeys.includes(stepKey)) continue
+        if (stepKeys && !stepKeys.includes(stepKey)) continue
         const recovery = await ipc.invokeWithProjectSession(projectSession, 'finalization-generation:read', {
           slot: { source: this.params.finalizedSource, stepKey },
         })
@@ -461,7 +493,6 @@ export class RunFinalizePostProcessCommand extends BaseWorkflowCommand<PostProce
       chapterDrafts.some(draft => draft.status === 'superseded'),
     )
     // 旧版本的跑批里可能留着现在已没有的步骤（如 style_analysis），跳过它们，只有一步都跑不了时才报错。
-    const { stepKeys } = this.params
     const steps = stepKeys ? allSteps.filter(step => stepKeys.includes(step.key)) : allSteps
     if (steps.length === 0) {
       throw new Error(workflowUiText(
@@ -479,7 +510,7 @@ export class RunFinalizePostProcessCommand extends BaseWorkflowCommand<PostProce
       {
         stopOnFailure: this.params.stopOnFailure,
         onlyFailed: this.params.onlyFailed,
-        rerun: stepKeys,
+        rerun: repairNotes ? [...new Set(['chapter_notes', ...(stepKeys ?? [])])] : stepKeys,
         finalizedSource: this.params.finalizedSource,
         cancellation: context,
         projectSession,
